@@ -1,11 +1,23 @@
 package com.example.l2tp
 
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.text.InputType
+import android.view.Gravity
+import android.view.View
 import android.widget.*
 import java.io.*
 import java.net.*
@@ -15,6 +27,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 import kotlin.random.Random
+
 
 object Crypto {
     fun md4(m: ByteArray): ByteArray {
@@ -284,6 +297,7 @@ class L2tpClient(
     // ---------- main ----------
     fun start() {
         try {
+            L2tpVpnService.update(1)
             val addr = InetAddress.getByName(host)
             svc.protect(sock)
             dst = InetSocketAddress(addr, 1701)
@@ -316,6 +330,7 @@ class L2tpClient(
             tun = t
             val inp = FileInputStream(t.fileDescriptor); out = FileOutputStream(t.fileDescriptor)
             log("وصل شد ✅  IP: $ip")
+            L2tpVpnService.update(2, ip ?: "")
             thread {
                 val buf = ByteArray(2000)
                 try { while (alive) { val n = inp.read(buf); if (n > 0) sendPpp(0x0021, buf.copyOf(n)) } } catch (e: Exception) {}
@@ -332,7 +347,7 @@ class L2tpClient(
             }
         } catch (e: Exception) {
             if (alive) log("خطا: ${e.message}")
-        } finally { stop(); log("قطع شد") }
+        } finally { stop(); L2tpVpnService.update(0); log("قطع شد") }
     }
 
     fun stop() {
@@ -345,7 +360,16 @@ class L2tpClient(
 class L2tpVpnService : VpnService() {
     companion object {
         @Volatile var log: ((String) -> Unit)? = null
+        @Volatile var state: ((Int, String) -> Unit)? = null
         @Volatile var client: L2tpClient? = null
+        @Volatile var cur = 0
+        @Volatile var curInfo = ""
+        @Volatile var since = 0L
+        fun update(st: Int, info: String = "") {
+            cur = st; curInfo = info
+            if (st == 2) since = System.currentTimeMillis()
+            state?.invoke(st, info)
+        }
     }
 
     override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
@@ -361,42 +385,216 @@ class L2tpVpnService : VpnService() {
     override fun onDestroy() { client?.stop(); super.onDestroy() }
 }
 
+class PowerView(c: Context) : View(c) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; color = 0xFFFFFFFF.toInt()
+    }
+    fun setColor(col: Int) {
+        val d = GradientDrawable()
+        d.shape = GradientDrawable.OVAL
+        d.setColor(col)
+        d.setStroke(10, 0x55FFFFFF)
+        background = d
+    }
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat(); val cx = w / 2f; val cy = height / 2f; val r = w * 0.2f
+        p.strokeWidth = w * 0.05f
+        canvas.drawArc(cx - r, cy - r, cx + r, cy + r, -60f, 300f, false, p)
+        canvas.drawLine(cx, cy - r * 1.15f, cx, cy - r * 0.1f, p)
+    }
+}
+
 class MainActivity : Activity() {
+    private lateinit var power: PowerView
+    private lateinit var status: TextView
+    private lateinit var sub: TextView
+    private lateinit var logTv: TextView
     private lateinit var h: EditText
     private lateinit var u: EditText
     private lateinit var p: EditText
-
-    override fun onCreate(s: Bundle?) {
-        super.onCreate(s)
-        val sp = getSharedPreferences("c", MODE_PRIVATE)
-        fun et(hint: String, k: String, pw: Boolean = false) = EditText(this).apply {
-            this.hint = hint; setText(sp.getString(k, "")); setSingleLine()
-            if (pw) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    private var state = 0
+    private var t0 = 0L
+    private var ip = ""
+    private var err = ""
+    private val lines = ArrayList<String>()
+    private val handler = Handler(Looper.getMainLooper())
+    private var pulse: ObjectAnimator? = null
+    private val tick = object : Runnable {
+        override fun run() {
+            if (state != 2) return
+            val s = (System.currentTimeMillis() - t0) / 1000
+            sub.text = "IP: " + ip + "  •  " + String.format("%02d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
+            handler.postDelayed(this, 1000)
         }
-        h = et("Server (IP / host)", "h"); u = et("Username", "u"); p = et("Password", "p", true)
-        val tv = TextView(this)
-        val go = Button(this).apply { text = "Connect" }
-        val stop = Button(this).apply { text = "Disconnect" }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(40, 60, 40, 40)
-            addView(h); addView(u); addView(p); addView(go); addView(stop)
-            addView(ScrollView(context).apply { addView(tv) })
-        }
-        setContentView(root)
-        L2tpVpnService.log = { m -> runOnUiThread { tv.append(m + "\n") } }
-        go.setOnClickListener {
-            sp.edit().putString("h", h.text.toString().trim()).putString("u", u.text.toString())
-                .putString("p", p.text.toString()).apply()
-            val i = VpnService.prepare(this)
-            if (i != null) startActivityForResult(i, 1) else connect()
-        }
-        stop.setOnClickListener { startService(Intent(this, L2tpVpnService::class.java).setAction("STOP")) }
     }
 
-    override fun onActivityResult(r: Int, res: Int, d: Intent?) { if (r == 1 && res == RESULT_OK) connect() }
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun round(color: Int, r: Int): GradientDrawable {
+        val d = GradientDrawable()
+        d.setColor(color)
+        d.cornerRadius = dp(r).toFloat()
+        return d
+    }
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        window.statusBarColor = 0xFF0F172A.toInt()
+        window.navigationBarColor = 0xFF0F172A.toInt()
+        val sp = getSharedPreferences("c", MODE_PRIVATE)
+
+        fun field(hint: String, k: String, kind: Int) = EditText(this).apply {
+            this.hint = hint
+            setText(sp.getString(k, ""))
+            setSingleLine()
+            inputType = kind
+            gravity = Gravity.CENTER
+            textSize = 16f
+            setTextColor(0xFFF1F5F9.toInt())
+            setHintTextColor(0xFF64748B.toInt())
+            background = round(0xFF1E293B.toInt(), 14)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        fun tv(sz: Float, col: Int, bold: Boolean) = TextView(this).apply {
+            textSize = sz
+            setTextColor(col)
+            gravity = Gravity.CENTER
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+        fun lp(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+
+        h = field("آدرس سرور (IP یا دامنه)", "h", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        u = field("نام کاربری", "u", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        p = field("رمز عبور", "p", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+
+        val head = tv(20f, 0xFFF1F5F9.toInt(), true)
+        head.text = "L2TP VPN"
+        status = tv(24f, 0xFF94A3B8.toInt(), true)
+        sub = tv(14f, 0xFF64748B.toInt(), false)
+        power = PowerView(this)
+        val pl = LinearLayout.LayoutParams(dp(180), dp(180))
+        pl.gravity = Gravity.CENTER_HORIZONTAL
+        pl.topMargin = dp(28)
+        pl.bottomMargin = dp(20)
+        power.layoutParams = pl
+        power.setOnClickListener { onPower() }
+
+        val toggle = tv(13f, 0xFF64748B.toInt(), false)
+        toggle.text = "نمایش جزئیات"
+        toggle.setPadding(0, dp(28), 0, dp(8))
+        logTv = TextView(this)
+        logTv.textSize = 11f
+        logTv.setTextColor(0xFF94A3B8.toInt())
+        logTv.visibility = View.GONE
+        toggle.setOnClickListener {
+            val show = logTv.visibility != View.VISIBLE
+            logTv.visibility = if (show) View.VISIBLE else View.GONE
+            toggle.text = if (show) "پنهان کردن جزئیات" else "نمایش جزئیات"
+        }
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(24), dp(40), dp(24), dp(32))
+        col.addView(head)
+        col.addView(power)
+        col.addView(status)
+        col.addView(sub)
+        col.addView(h, lp(34))
+        col.addView(u, lp(10))
+        col.addView(p, lp(10))
+        col.addView(toggle)
+        col.addView(logTv)
+
+        val root = ScrollView(this)
+        root.setBackgroundColor(0xFF0F172A.toInt())
+        root.isFillViewport = true
+        root.addView(col)
+        setContentView(root)
+
+        L2tpVpnService.log = { m -> runOnUiThread { addLog(m) } }
+        L2tpVpnService.state = { st, info -> runOnUiThread { setState(st, info) } }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        setState(L2tpVpnService.cur, L2tpVpnService.curInfo)
+    }
+
+    private fun addLog(m: String) {
+        if (m.startsWith("خطا")) err = m
+        lines.add(m)
+        if (lines.size > 14) lines.removeAt(0)
+        logTv.text = lines.joinToString("\n")
+    }
+
+    private fun setState(st: Int, info: String) {
+        state = st
+        handler.removeCallbacks(tick)
+        pulse?.cancel()
+        pulse = null
+        power.scaleX = 1f
+        power.scaleY = 1f
+        if (st == 1) {
+            err = ""
+            status.text = "در حال اتصال..."
+            sub.text = h.text.toString().trim()
+            val a = ObjectAnimator.ofPropertyValuesHolder(
+                power,
+                PropertyValuesHolder.ofFloat("scaleX", 1f, 1.07f),
+                PropertyValuesHolder.ofFloat("scaleY", 1f, 1.07f)
+            )
+            a.duration = 700
+            a.repeatCount = ValueAnimator.INFINITE
+            a.repeatMode = ValueAnimator.REVERSE
+            a.start()
+            pulse = a
+        } else if (st == 2) {
+            ip = info
+            t0 = if (L2tpVpnService.since > 0) L2tpVpnService.since else System.currentTimeMillis()
+            status.text = "وصل شد"
+            tick.run()
+        } else if (err.isEmpty()) {
+            status.text = "قطع"
+            sub.text = "برای اتصال دکمه رو بزن"
+        } else {
+            status.text = "اتصال ناموفق"
+            sub.text = err.removePrefix("خطا:").trim()
+        }
+        val c: Int = if (st == 1) 0xFFF59E0B.toInt()
+            else if (st == 2) 0xFF22C55E.toInt()
+            else if (err.isEmpty()) 0xFF475569.toInt()
+            else 0xFFEF4444.toInt()
+        power.setColor(c)
+        status.setTextColor(if (st == 0 && err.isEmpty()) 0xFF94A3B8.toInt() else c)
+        for (e in listOf(h, u, p)) {
+            e.isEnabled = st == 0
+            e.alpha = if (st == 0) 1f else 0.5f
+        }
+    }
+
+    private fun onPower() {
+        if (state != 0) {
+            startService(Intent(this, L2tpVpnService::class.java).setAction("STOP"))
+            return
+        }
+        val host = h.text.toString().trim()
+        if (host.isEmpty() || u.text.isEmpty() || p.text.isEmpty()) {
+            Toast.makeText(this, "آدرس سرور، نام کاربری و رمز رو وارد کن", Toast.LENGTH_SHORT).show()
+            return
+        }
+        getSharedPreferences("c", MODE_PRIVATE).edit()
+            .putString("h", host).putString("u", u.text.toString()).putString("p", p.text.toString()).apply()
+        val i = VpnService.prepare(this)
+        if (i != null) startActivityForResult(i, 1) else connect()
+    }
+
+    override fun onActivityResult(r: Int, res: Int, d: Intent?) {
+        if (r == 1 && res == RESULT_OK) connect()
+    }
 
     private fun connect() {
         startService(Intent(this, L2tpVpnService::class.java)
-            .putExtra("h", h.text.toString().trim()).putExtra("u", u.text.toString()).putExtra("p", p.text.toString()))
+            .putExtra("h", h.text.toString().trim())
+            .putExtra("u", u.text.toString())
+            .putExtra("p", p.text.toString()))
     }
 }
